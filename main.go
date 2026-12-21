@@ -6,6 +6,7 @@ import (
 	"embed"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -22,11 +23,18 @@ func main() {
 		}
 	}()
 
+	hostFlag := flag.String("host", "127.0.0.1", "HTTP 服务监听 IP，默认仅限本机")
 	portFlag := flag.String("port", "8088", "HTTP 服务监听端口")
 	noBrowserFlag := flag.Bool("no-browser", false, "是否禁用自动打开浏览器")
 	flag.Parse()
 
-	// 环境检测
+	host := net.ParseIP(*hostFlag)
+	if host == nil {
+		core.PrintErr("❌ -host 需要指定有效的监听 IP")
+		core.PauseOnExit()
+		return
+	}
+
 	core.CheckAdb()
 
 	// 生产模式隐藏 gin 调试日志
@@ -50,7 +58,21 @@ func main() {
 		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
 	})
 
-	serverURL := fmt.Sprintf("http://localhost:%s", *portFlag)
+	listener, err := net.Listen("tcp", net.JoinHostPort(host.String(), *portFlag))
+	if err != nil {
+		core.PrintErr(fmt.Sprintf("❌ 服务启动失败: %v", err))
+		core.PauseOnExit()
+		return
+	}
+	if !host.IsLoopback() {
+		core.PrintWarn("⚠️ 已允许网络访问，能连接此服务的用户可直接执行 ADB 命令。请仅在可信网络使用。")
+	}
+	// 保留 localhost 作为默认页面来源，沿用浏览器中已有的分组配置。
+	browserHost := host.String()
+	if browserHost == "127.0.0.1" || host.IsUnspecified() {
+		browserHost = "localhost"
+	}
+	serverURL := "http://" + net.JoinHostPort(browserHost, fmt.Sprint(listener.Addr().(*net.TCPAddr).Port))
 
 	fmt.Println("==================================================")
 	fmt.Println(" 🛠️  ADB Toolkit 可视化调试工具箱已启动")
@@ -63,7 +85,7 @@ func main() {
 		}()
 	}
 
-	if err := r.Run(":" + *portFlag); err != nil {
+	if err := r.RunListener(listener); err != nil {
 		core.PrintErr(fmt.Sprintf("❌ 服务启动失败: %v", err))
 		core.PauseOnExit()
 	}

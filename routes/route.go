@@ -2,13 +2,16 @@ package routes
 
 import (
 	"adb-toolkit/controllers"
+	"adb-toolkit/dto/response"
+	"net"
+	"net/http"
+	"net/url"
 
 	"github.com/gin-gonic/gin"
 )
 
 func InitRoute(engine *gin.Engine) {
-	// 添加跨域中间件
-	engine.Use(CORSMiddleware())
+	engine.Use(checkOrigin)
 
 	adbCtrl := &controllers.AdbController{}
 	toolCtrl := &controllers.ToolController{}
@@ -18,18 +21,13 @@ func InitRoute(engine *gin.Engine) {
 	engine.GET("/ip", toolCtrl.Ip)
 }
 
-// CORSMiddleware 是跨域中间件函数
-func CORSMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
-		c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
-
-		if c.Request.Method == "OPTIONS" {
-			c.AbortWithStatus(200)
-			return
-		}
-
-		c.Next()
+// 直接拒绝跨站表单提交，仅移除 CORS 响应头无法阻止请求执行。
+func checkOrigin(c *gin.Context) {
+	host := (&url.URL{Host: c.Request.Host}).Hostname()
+	origin := c.GetHeader("Origin")
+	if (host != "localhost" && net.ParseIP(host) == nil) ||
+		(origin != "" && origin != "http://"+c.Request.Host) {
+		c.Abort()
+		response.Fail(c, http.StatusForbidden, "请通过工具本身的页面访问")
 	}
 }

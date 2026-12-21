@@ -1,90 +1,81 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
 
-// GetLocalIp 获取本机局域网 IPv4 地址（跨平台支持 macOS / Windows / Linux）
+type LocalAddress struct {
+	Name string `json:"name"`
+	IP   string `json:"ip"`
+}
+
 func GetLocalIp() (string, error) {
+	addresses, err := LocalAddresses()
+	if err != nil {
+		return "", err
+	}
+	return addresses[0].IP, nil
+}
+
+func LocalAddresses() ([]LocalAddress, error) {
 	interfaces, err := net.Interfaces()
 	if err != nil {
-		return "", fmt.Errorf("获取网络接口列表失败: %w", err)
+		return nil, fmt.Errorf("获取网络接口列表失败: %w", err)
 	}
 
-	// 候选 IP 列表，优先局域网常用私有网段 (192.168.x.x > 10.x.x.x > 172.16~31.x.x)
-	var fallbackIP string
-
+	var addresses []LocalAddress
 	for _, iface := range interfaces {
-		// 跳过未启用、环回以及点对点接口
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagPointToPoint != 0 {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 || virtualInterface(iface.Name) {
 			continue
 		}
-
-		nameLower := strings.ToLower(iface.Name)
-		// 过滤常见的虚拟网卡接口
-		if strings.Contains(nameLower, "docker") ||
-			strings.Contains(nameLower, "veth") ||
-			strings.Contains(nameLower, "br-") ||
-			strings.Contains(nameLower, "vmnet") ||
-			strings.Contains(nameLower, "vethernet") ||
-			strings.Contains(nameLower, "tailscale") ||
-			strings.Contains(nameLower, "virbr") ||
-			strings.Contains(nameLower, "tun") ||
-			strings.Contains(nameLower, "tap") {
-			continue
-		}
-
 		addrs, err := iface.Addrs()
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("读取网卡 %s 失败: %w", iface.Name, err)
 		}
-
 		for _, addr := range addrs {
-			var ip net.IP
-			switch v := addr.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-
-			if ip == nil || ip.IsLoopback() {
+			ipnet, ok := addr.(*net.IPNet)
+			if !ok || ipnet.IP.To4() == nil || !ipnet.IP.IsGlobalUnicast() {
 				continue
 			}
-
-			ip4 := ip.To4()
-			if ip4 == nil {
-				continue
-			}
-
-			ipStr := ip4.String()
-			// 优先匹配 192.168.x.x
-			if strings.HasPrefix(ipStr, "192.168.") {
-				return ipStr, nil
-			}
-			// 其次匹配 10.x.x.x 或 172.16~31.x.x
-			if strings.HasPrefix(ipStr, "10.") || isPrivate172(ip4) {
-				fallbackIP = ipStr
-				continue
-			}
-
-			if fallbackIP == "" {
-				fallbackIP = ipStr
-			}
+			addresses = append(addresses, LocalAddress{Name: iface.Name, IP: ipnet.IP.String()})
 		}
 	}
-
-	if fallbackIP != "" {
-		return fallbackIP, nil
+	if len(addresses) == 0 {
+		return nil, fmt.Errorf("没有可用的局域网 IPv4 地址，请检查 Wi-Fi 或有线网络")
 	}
+	sort.SliceStable(addresses, func(i, j int) bool {
+		return addressPriority(addresses[i].IP) < addressPriority(addresses[j].IP)
+	})
+	return addresses, nil
+}
 
-	return "127.0.0.1", nil
+func virtualInterface(name string) bool {
+	name = strings.ToLower(name)
+	for _, part := range []string{"docker", "veth", "br-", "vmnet", "tailscale", "virbr", "tun", "tap", "bridge", "vboxnet", "awdl", "llw"} {
+		if strings.Contains(name, part) {
+			return true
+		}
+	}
+	return false
+}
+
+func addressPriority(ip string) int {
+	switch {
+	case strings.HasPrefix(ip, "192.168."):
+		return 0
+	case strings.HasPrefix(ip, "10."), isPrivate172(net.ParseIP(ip)):
+		return 1
+	default:
+		return 2
+	}
 }
 
 func isPrivate172(ip net.IP) bool {
@@ -99,10 +90,11 @@ func isPrivate172(ip net.IP) bool {
 
 // CheckAdb 检查 adb 环境变量配置是否正常
 func CheckAdb() bool {
-	cmd := exec.Command("adb", "version")
-	err := cmd.Run()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := runADB(ctx, "version")
 	if err != nil {
-		PrintWarn("⚠️ 未检测到 adb 环境变量或 adb 未安装，部分 ADB 操作可能无法执行。请确保系统已安装 Android Platform Tools 并配置 PATH。")
+		PrintWarn("⚠️ 请检查 Android Platform Tools 和 PATH 配置。adb version 失败: " + err.Error())
 		return false
 	}
 	return true
@@ -131,9 +123,6 @@ func PrintSuccess(msg string) {
 
 // OpenBrowser 打开系统默认浏览器并访问指定 url
 func OpenBrowser(url string) {
-	// 等待服务监听就绪
-	time.Sleep(300 * time.Millisecond)
-
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
@@ -156,4 +145,3 @@ func PauseOnExit() {
 		_, _ = os.Stdin.Read(b[:])
 	}
 }
-

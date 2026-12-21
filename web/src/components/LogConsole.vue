@@ -1,135 +1,137 @@
 <template>
-  <div v-show="logs.length > 0" class="result-section">
-    <div class="result-header">
-      <span class="result-title">📋 执行日志与输出 ({{ logs.length }})</span>
-      <a-button type="link" size="small" @click="$emit('clear-logs')">清空日志</a-button>
+  <section v-if="logs.length || running.size" class="panel">
+    <header>
+      <strong>执行日志 · {{ logs.length }}</strong>
+      <button class="link" :aria-expanded="open" @click="open = !open">{{ open ? '折叠' : '展开' }}</button>
+      <button class="link end" :disabled="!logs.length" @click="clear">清空日志</button>
+    </header>
+    <div v-for="[key, job] in running" :key="key" class="meta pending">
+      <span role="status">执行中</span>
+      <strong>{{ job.target }} · {{ job.title }}</strong>
+      <button class="link danger end" @click="$emit('cancel', key)">取消</button>
     </div>
-    <a-spin :spinning="spinning">
-      <div class="timeline-container">
-        <a-timeline>
-          <a-timeline-item
-            v-for="(item, index) in logs"
-            :key="index"
-            :color="item.color"
-          >
-            <div class="log-card">
-              <div class="log-meta">
-                <span class="log-time">{{ item.time }}</span>
-                <span class="log-cmd">{{ item.title }}</span>
-                <a-button type="text" size="small" class="copy-btn" @click="copyText(item.data)">复制</a-button>
-              </div>
-              <pre class="log-output">{{ item.data }}</pre>
-            </div>
-          </a-timeline-item>
-        </a-timeline>
+    <template v-if="open && logs.length">
+      <div class="filters">
+        <select v-model="device" aria-label="按设备筛选">
+          <option value="">全部设备</option>
+          <option v-for="target in targets" :key="target">{{ target }}</option>
+        </select>
+        <input v-model.trim="keyword" type="search" aria-label="命令关键词" placeholder="命令、包名或参数" />
+        <select v-model="status" aria-label="按结果筛选">
+          <option value="">全部结果</option>
+          <option>成功</option>
+          <option>失败</option>
+          <option>已取消</option>
+          <option>结果未知</option>
+        </select>
+        <button class="link" @click="resetFilters">重置筛选</button>
       </div>
-    </a-spin>
-  </div>
+      <ol>
+        <li v-if="!filtered.length">没有符合条件的记录</li>
+        <li v-for="item in filtered" :key="item.id">
+          <div class="meta">
+            <span :class="{ failed: item.status !== '成功' }">{{ item.status }}</span>
+            <time>{{ item.time }}</time>
+            <small>{{ item.duration }} ms</small>
+            <strong>{{ item.target }} · {{ item.title }}</strong>
+            <div class="end">
+              <button v-if="item.cmd" class="link" @click="$emit('refill', item)">回填命令</button>
+              <button class="link" @click="copyText(item.data)">复制</button>
+            </div>
+          </div>
+          <details v-if="item.data.length > 500 || item.data.split('\n', 7).length > 6">
+            <summary>{{ item.data.slice(0, 90).split('\n')[0] }}… · 展开或折叠输出</summary>
+            <pre>{{ item.data }}</pre>
+          </details>
+          <pre v-else>{{ item.data }}</pre>
+        </li>
+      </ol>
+    </template>
+  </section>
 </template>
 
 <script>
-import { message } from 'ant-design-vue';
+import { message } from '@/utils/message';
 
 export default {
   name: 'LogConsole',
   props: {
-    logs: {
-      type: Array,
-      default: () => []
+    logs: { type: Array, default: () => [] },
+    running: { type: Map, required: true }
+  },
+  emits: ['clear-logs', 'cancel', 'refill'],
+  data() {
+    return { open: true, device: '', keyword: '', status: '' };
+  },
+  computed: {
+    targets() {
+      return [...new Set(this.logs.map(item => item.target))];
     },
-    spinning: {
-      type: Boolean,
-      default: false
+    filtered() {
+      const keyword = this.keyword.toLowerCase();
+      return this.logs.filter(item =>
+        (!this.device || item.target === this.device) &&
+        (!this.status || item.status === this.status) &&
+        item.title.toLowerCase().includes(keyword)
+      );
     }
   },
-  emits: ['clear-logs'],
   methods: {
-    copyText(text) {
-      if (!text) return;
-      navigator.clipboard
-        .writeText(text)
-        .then(() => {
-          message.success('已复制到剪贴板');
-        })
-        .catch(() => {
-          message.error('复制失败，请手动选取复制');
-        });
+    resetFilters() {
+      this.device = this.keyword = this.status = '';
+    },
+    clear() {
+      this.resetFilters();
+      this.$emit('clear-logs');
+    },
+    async copyText(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        message.success('已复制到剪贴板');
+      } catch {
+        message.error('复制失败，请手动选取复制');
+      }
     }
   }
 };
 </script>
 
 <style scoped>
-.result-section {
-  margin-bottom: 20px;
-  background: #ffffff;
-  border-radius: 8px;
-  padding: 16px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
-}
-
-.result-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 12px;
-  border-bottom: 1px solid #f0f0f0;
-  padding-bottom: 8px;
-}
-
-.result-title {
-  font-weight: 600;
-  color: #262626;
-}
-
-.timeline-container {
-  max-height: 320px;
-  overflow-y: auto;
-  padding-right: 8px;
-}
-
-.log-card {
-  background: #fafafa;
-  border: 1px solid #f0f0f0;
-  border-radius: 6px;
-  padding: 8px 12px;
-  margin-bottom: 4px;
-}
-
-.log-meta {
+header, .meta, .filters {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-bottom: 6px;
+  flex-wrap: wrap;
 }
-
-.log-time {
-  font-size: 12px;
-  color: #8c8c8c;
-  font-family: monospace;
-}
-
-.log-cmd {
-  font-size: 13px;
-  font-weight: 600;
-  color: #1890ff;
-  flex: 1;
-}
-
-.copy-btn {
-  padding: 0;
-  height: auto;
-}
-
-.log-output {
-  margin: 0;
+header { padding: 12px 18px; }
+.pending, .filters { padding: 0 18px 10px; }
+.filters select { width: auto; max-width: 100%; }
+.filters input { flex: 1 1 200px; }
+.end { margin-left: auto; }
+ol { list-style: none; max-height: 440px; overflow: auto; margin: 0; padding: 0 18px; }
+li { border-top: 1px solid var(--border); padding: 10px 0; }
+.meta { font-size: 13px; }
+.meta span { flex-shrink: 0; color: #10704a; }
+.meta.pending span { color: var(--primary); }
+.meta .failed { color: var(--danger); }
+time, small { color: var(--muted); font: 12px monospace; }
+strong { overflow-wrap: anywhere; }
+.meta strong { flex: 1 1 220px; }
+summary { cursor: pointer; font-size: 13px; color: var(--muted); margin-top: 6px; overflow-wrap: anywhere; }
+pre {
+  margin: 6px 0 0;
+  padding: 10px;
+  border-radius: 6px;
+  background: #f5f7fa;
   white-space: pre-wrap;
-  word-break: break-all;
-  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
-  font-size: 12.5px;
-  line-height: 1.45;
-  color: #262626;
-  max-height: 200px;
-  overflow-y: auto;
+  overflow-wrap: anywhere;
+  font: 13px/1.5 "SFMono-Regular", Consolas, monospace;
+  max-height: 280px;
+  overflow: auto;
+}
+@media (max-width: 540px) {
+  .meta { gap: 4px 10px; }
+  .meta strong { order: 1; flex-basis: 100%; }
+  .filters input { order: 1; }
 }
 </style>

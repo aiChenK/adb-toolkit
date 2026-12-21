@@ -128,3 +128,27 @@ func TestGetLocalIp(t *testing.T) {
 	}
 }
 
+func TestTargetedCommand(t *testing.T) {
+	const network = "192.168.1.100:5555"
+	for _, tc := range []struct {
+		ip, cmd string
+		want    []string // nil 表示拒绝执行
+	}{
+		{"emulator-5554", "adb shell wm size", []string{"-s", "emulator-5554", "shell", "wm", "size"}},
+		{"R58M", "shell pm list packages -s android", []string{"-s", "R58M", "shell", "pm", "list", "packages", "-s", "android"}},
+		{"R58M", "-s R58M shell id", []string{"-s", "R58M", "shell", "id"}},
+		{"R58M", "adb -s other shell id", nil},
+		{"R58M", "-s1234 shell id", nil},
+		{network, "adb devices", []string{"devices"}},
+		{"192.168.1.100", "disconnect", []string{"disconnect", network}},
+		{network, "adb -s " + network + " disconnect", []string{"disconnect", network}},
+		{network, "disconnect 192.168.1.101", nil},
+		{"", "disconnect", nil},
+		{"emulator-5554", "disconnect", nil},
+	} {
+		got, err := freeCommandArgs(tc.cmd, deviceAddress(tc.ip, "5555"))
+		if (err != nil) != (tc.want == nil) || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("target %q, cmd %q: got %q, %v; want %q", tc.ip, tc.cmd, got, err, tc.want)
+		}
+	}
+}

@@ -1,61 +1,35 @@
-import axios from 'axios'
-import { message } from 'ant-design-vue'
+export async function request(url, options = {}) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (options.signal?.aborted) abort();
+  options.signal?.addEventListener('abort', abort);
+  const timer = setTimeout(abort, 25000);
+  let response;
+  try {
+    response = await fetch(url, { ...options, signal: controller.signal });
+    const result = await response.json();
 
-axios.defaults.timeout = 25000
-
-export function GET(url, params, option = {}, config = {}) {
-  if (params) {
-    config.params = params
+    if (!response.ok || result?.success === false) {
+      const error = new Error(result?.errMessage || result?.error || `请求 ${url} 失败 (HTTP ${response.status})`);
+      if (response.status === 504) error.name = 'TimeoutError';
+      throw error;
+    }
+    if (result?.success !== true || !('data' in result)) {
+      throw new Error(`接口 ${url} 返回格式错误`);
+    }
+    return result.data;
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      if (options.signal?.aborted) throw new Error('已取消请求，设备端结果未知');
+      const detail = url === '/adb' ? '，设备端结果未知' : '';
+      throw new DOMException(`请求 ${url} 超时（25 秒）${detail}`, 'TimeoutError');
+    }
+    if (error instanceof SyntaxError) {
+      throw new Error(`接口 ${url} 未返回有效 JSON (HTTP ${response.status})`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', abort);
   }
-  return fetch(url, 'get', option, config)
-}
-
-export function POST(url, params, option = {}, config = {}) {
-  if (params) {
-    config.data = params
-  }
-  return fetch(url, 'post', option, config)
-}
-
-export function DELETE(url, params, option = {}, config = {}) {
-  if (params) {
-    config.params = params
-  }
-  return fetch(url, 'delete', option, config)
-}
-
-export function PATCH(url, params, option = {}, config = {}) {
-  if (params) {
-    config.data = params
-  }
-  return fetch(url, 'patch', option, config)
-}
-
-// 统一请求封装
-function fetch(url, method, option, config) {
-  config.url = url
-  config.method = method || 'get'
-  return axios(config)
-    .then(res => {
-      if (typeof res === 'string') {
-        return Promise.reject(new Error(`接口 ${url} 未返回正确格式`))
-      }
-      if (option.successMsg) {
-        message.success(typeof option.successMsg === 'string' ? option.successMsg : '操作成功')
-      }
-      return Promise.resolve(res)
-    })
-    .catch(err => {
-      const errorMsg =
-        option.errorMsg ||
-        (err.response && err.response.data && (err.response.data.errMessage || err.response.data.error)) ||
-        err.message ||
-        err.statusText ||
-        '网络请求失败'
-
-      if (option.errorMsg !== false) {
-        message.error(errorMsg)
-      }
-      return Promise.reject(errorMsg)
-    })
 }

@@ -1,28 +1,16 @@
-# adb-web
+# ADB Toolkit 前端
 
-## Project setup
-```
-npm install
-```
+使用 Vue 3 和 Vite。需要 Node.js `^20.19.0 || >=22.12.0` 和 npm。
 
-### Compiles and hot-reloads for development
-```
-npm run serve
-```
+在 `web` 目录执行以下命令。
 
-### Compiles and minifies for production
-```
-npm run build
+```bash
+npm ci              # 按锁文件安装依赖
+npm run serve       # 启动开发服务，默认地址为 http://localhost:8080
+npm run build       # 构建到 dist，不生成生产 Source Map
 ```
 
-### Lints and fixes files
-```
-npm run lint
-```
-
-### Customize configuration
-See [Configuration Reference](https://cli.vuejs.org/config/).
-
+[vite.config.js](./vite.config.js) 将 `/adb`、`/devices` 和 `/ip` 代理至 `http://127.0.0.1:8088`，保留开发页面的 Host 以便后端校验请求来源。
 
 ## 更新日志
 

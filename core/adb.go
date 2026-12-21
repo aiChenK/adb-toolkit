@@ -3,209 +3,233 @@ package core
 import (
 	"adb-toolkit/dto/request"
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
+	"time"
 )
 
 type DeviceInfo struct {
-	ID     string `json:"id"`
-	Status string `json:"status"`
-	Type   string `json:"type"` // "usb" 或 "tcpip"
+	ID          string `json:"id"`
+	Model       string `json:"model"`
+	Status      string `json:"status"`
+	Type        string `json:"type"` // "usb" 或 "tcpip"
+	TransportID string `json:"transportId,omitempty"`
 }
 
-// Exec 执行指定 ADB 命令并返回输出和可能的错误
-func Exec(commandForm request.CommandForm) (output string, err error) {
-	var args []string
+var ErrADBTimeout = errors.New("ADB 命令执行超时，设备端结果未知")
 
-	targetAddr := ""
-	if commandForm.Ip != "" {
-		port := commandForm.Port
-		if port == "" {
-			port = "5555"
+const adbTimeout = 20 * time.Second
+
+// Exec 的超时覆盖设备检查、重连和实际操作。
+func Exec(ctx context.Context, form request.CommandForm) (any, error) {
+	ctx, cancel := context.WithTimeout(ctx, adbTimeout)
+	defer cancel()
+
+	if form.Op == "free" {
+		args, err := freeCommandArgs(form.Cmd, form.Target)
+		if err != nil {
+			return "", err
 		}
-		targetAddr = fmt.Sprintf("%s:%s", commandForm.Ip, port)
+		return runADB(ctx, args...)
 	}
 
-	needConnectDevice := false
+	target := form.Target
+	if target == "" {
+		target = deviceAddress(form.Ip, form.Port)
+	}
+	switch form.Op {
+	case "connect", "disconnect", "reconnect":
+		if !isWirelessTarget(target) {
+			return "", fmt.Errorf("请指定网络设备地址，例如 192.168.1.100:5555")
+		}
+		return deviceConnection(ctx, target, form.Op)
+	}
+	if isNetworkAddress(target) {
+		if _, err := deviceConnection(ctx, target, "connect"); err != nil {
+			return "", err
+		}
+	}
 
-	switch commandForm.Op {
+	args := []string{"-s", target, "shell"}
+	switch form.Op {
+	case "getProxy":
+		return readProxy(ctx, target)
 	case "setProxy":
-		needConnectDevice = true
-		args = []string{"-s", targetAddr, "shell", "settings", "put", "global", "http_proxy", commandForm.ProxyAddr}
+		return changeProxy(ctx, target, form.ProxyAddr)
 	case "delProxy":
-		needConnectDevice = true
-		args = []string{"-s", targetAddr, "shell", "settings", "put", "global", "http_proxy", ":0"}
+		return changeProxy(ctx, target, "")
+	case "listPackages":
+		return listPackages(ctx, target)
+	case "getAppInfo":
+		return getAppInfo(ctx, target, form.PackageName)
+	case "start", "restart":
+		return launchApp(ctx, target, form.PackageName, form.Op == "restart")
 	case "clear":
-		needConnectDevice = true
-		args = []string{"-s", targetAddr, "shell", "pm", "clear", commandForm.PackageName}
+		args = append(args, "pm", "clear", form.PackageName)
+	case "clearCache":
+		// 部分 Android 版本打印帮助后仍以非零状态退出，以帮助中声明的选项为准。
+		help, err := runADB(ctx, "-s", target, "shell", "pm", "help")
+		if err != nil && (ctx.Err() != nil || !strings.Contains(help, "clear ")) {
+			return help, err
+		}
+		if !strings.Contains(help, "--cache-only") {
+			return "", fmt.Errorf("当前设备不支持单独清理缓存，未清除应用数据")
+		}
+		args = append(args, "pm", "clear", "--cache-only", form.PackageName)
 	case "stop":
-		needConnectDevice = true
-		args = []string{"-s", targetAddr, "shell", "am", "force-stop", commandForm.PackageName}
+		args = append(args, "am", "force-stop", form.PackageName)
 	case "getPackage":
-		if targetAddr == "" {
-			return "设备 IP 不能为空", fmt.Errorf("设备 IP 不能为空")
-		}
-		if connErr := deviceConnect(targetAddr, false); connErr != nil {
-			return fmt.Sprintf("连接设备 %s 失败: %v", targetAddr, connErr), connErr
-		}
-		pkgName, pkgErr := getActivePackage(targetAddr)
-		if pkgErr != nil {
-			return pkgErr.Error(), pkgErr
-		}
-		fmt.Printf("📱 获取设备 [%s] 当前运行包名: %s\n", targetAddr, pkgName)
-		return pkgName, nil
+		return getActivePackage(ctx, target)
 	default:
-		// 自由命令处理
-		trimmedCmd := strings.TrimSpace(commandForm.Cmd)
-		if trimmedCmd == "" {
-			return "命令内容不可为空", fmt.Errorf("命令内容不可为空")
-		}
-		// 去除前导 "adb "
-		if strings.HasPrefix(trimmedCmd, "adb ") {
-			trimmedCmd = strings.TrimPrefix(trimmedCmd, "adb ")
-		}
-		args = parseCommandArgs(trimmedCmd)
+		return "", fmt.Errorf("不支持的操作 %q", form.Op)
 	}
-
-	if needConnectDevice && targetAddr != "" {
-		if connErr := deviceConnect(targetAddr, false); connErr != nil {
-			return fmt.Sprintf("连接设备 %s 失败: %v", targetAddr, connErr), connErr
-		}
-	}
-
-	cmdStr := "adb " + strings.Join(args, " ")
-	fmt.Println("🚀 执行命令:", cmdStr)
-
-	cmd := exec.Command("adb", args...)
-	var stdoutStderr bytes.Buffer
-	cmd.Stdout = &stdoutStderr
-	cmd.Stderr = &stdoutStderr
-
-	runErr := cmd.Run()
-	output = strings.TrimSpace(stdoutStderr.String())
-
-	if runErr != nil {
-		if output == "" {
-			output = runErr.Error()
-		}
-		return output, runErr
-	}
-
-	return output, nil
+	return runADB(ctx, args...)
 }
 
-// parseCommandArgs 解析带引号的命令行参数
-func parseCommandArgs(cmdStr string) []string {
-	var args []string
-	var current strings.Builder
-	inQuote := false
-	var quoteChar rune
-
-	for _, r := range cmdStr {
-		switch {
-		case r == '\'' || r == '"':
-			if inQuote && r == quoteChar {
-				inQuote = false
-			} else if !inQuote {
-				inQuote = true
-				quoteChar = r
-			} else {
-				current.WriteRune(r)
-			}
-		case r == ' ' || r == '\t':
-			if inQuote {
-				current.WriteRune(r)
-			} else if current.Len() > 0 {
-				args = append(args, current.String())
-				current.Reset()
-			}
-		default:
-			current.WriteRune(r)
-		}
+func runADB(ctx context.Context, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "adb", args...)
+	var out adbOutput
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
+	output := strings.TrimSpace(out.buf.String())
+	if out.truncated {
+		output += "\n[输出超过 1 MiB，已截断]"
 	}
-	if current.Len() > 0 {
-		args = append(args, current.String())
+	if err == nil {
+		return output, nil
 	}
-	return args
+	switch ctx.Err() {
+	case context.DeadlineExceeded:
+		err = ErrADBTimeout
+	case context.Canceled:
+		err = fmt.Errorf("已取消执行，设备端结果未知")
+	}
+	if output != "" {
+		err = fmt.Errorf("%w\n%s", err, output)
+	}
+	return output, err
 }
 
-// GetDevices 获取当前已连接的所有设备列表
-func GetDevices() ([]DeviceInfo, error) {
-	cmd := exec.Command("adb", "devices")
-	outputBytes, err := cmd.CombinedOutput()
+type adbOutput struct {
+	buf       bytes.Buffer
+	truncated bool
+}
+
+func (o *adbOutput) Write(p []byte) (int, error) {
+	// 超限后继续消费管道，避免 ADB 等待写入而无法退出。
+	n := len(p)
+	if left := (1 << 20) - o.buf.Len(); n > left {
+		o.truncated = true
+		p = p[:left]
+	}
+	o.buf.Write(p)
+	return n, nil
+}
+
+func GetDevices(ctx context.Context) ([]DeviceInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, adbTimeout)
+	defer cancel()
+	output, err := runADB(ctx, "devices", "-l")
 	if err != nil {
-		return nil, fmt.Errorf("执行 adb devices 失败: %w, 输出: %s", err, string(outputBytes))
-	}
-
-	lines := strings.Split(string(outputBytes), "\n")
-	if len(lines) <= 1 {
-		return []DeviceInfo{}, nil
-	}
-
-	var devices []DeviceInfo
-	// 过滤第一行 "List of devices attached"
-	for _, line := range lines[1:] {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 {
-			devID := fields[0]
-			devStatus := fields[1]
-			devType := "usb"
-			if strings.Contains(devID, ":") {
-				devType = "tcpip"
-			}
-			devices = append(devices, DeviceInfo{
-				ID:     devID,
-				Status: devStatus,
-				Type:   devType,
-			})
+		var executable *exec.Error
+		var path *os.PathError
+		if errors.As(err, &executable) || errors.As(err, &path) {
+			return nil, fmt.Errorf("无法启动 ADB，请安装 Android SDK Platform-Tools，检查 PATH 和执行权限后重启工具: %w", err)
 		}
+		return nil, fmt.Errorf("读取设备列表失败: %w", err)
+	}
+
+	// ADB 首次启动时可能在表头之前输出守护进程启动信息。
+	_, rows, ok := strings.Cut(output, "List of devices attached")
+	if !ok {
+		return nil, fmt.Errorf("无法识别 adb devices 输出: %s", output)
+	}
+	devices := []DeviceInfo{}
+	for _, line := range strings.Split(rows, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] == "*" {
+			continue
+		}
+		devType := "usb"
+		if isWirelessTarget(fields[0]) {
+			devType = "tcpip"
+		}
+		dev := DeviceInfo{ID: fields[0], Status: fields[1], Type: devType}
+		for _, field := range fields[2:] {
+			if strings.HasPrefix(field, "model:") {
+				dev.Model = strings.ReplaceAll(strings.TrimPrefix(field, "model:"), "_", " ")
+			} else if strings.HasPrefix(field, "transport_id:") {
+				dev.TransportID = strings.TrimPrefix(field, "transport_id:")
+			}
+		}
+		devices = append(devices, dev)
 	}
 	return devices, nil
 }
 
-// deviceConnect 自动检测并连接指定 IP:Port 设备
-func deviceConnect(targetAddr string, isRetry bool) error {
-	devices, err := GetDevices()
+func deviceConnection(ctx context.Context, target, op string) (string, error) {
+	status, err := deviceStatus(ctx, target)
 	if err != nil {
-		return err
+		return "", err
 	}
-
-	deviceStatus := ""
-	found := false
-	for _, dev := range devices {
-		if dev.ID == targetAddr {
-			found = true
-			deviceStatus = dev.Status
-			break
+	if status == "device" && op == "connect" {
+		return "设备已连接", nil
+	}
+	if status == "未连接" && op == "disconnect" {
+		return "设备已断开", nil
+	}
+	if status == "offline" || (op != "connect" && status != "未连接") {
+		output, err := runADB(ctx, "disconnect", target)
+		if err != nil {
+			return output, fmt.Errorf("断开设备 %s 失败: %w", target, err)
+		}
+		status, err = deviceStatus(ctx, target)
+		if err != nil {
+			return output, err
+		}
+		if status != "未连接" {
+			return output, fmt.Errorf("设备 %s 未断开（%s）: %s", target, status, output)
+		}
+		if op == "disconnect" {
+			return output, nil
 		}
 	}
-
-	// 如果未连接或状态非 device，尝试重连
-	if !found || deviceStatus != "device" {
-		if !isRetry {
-			if found && deviceStatus != "device" {
-				// 定向断开异常设备，避免影响全局
-				_, _ = exec.Command("adb", "disconnect", targetAddr).CombinedOutput()
-			}
-			// 执行重连
-			connectOut, connErr := exec.Command("adb", "connect", targetAddr).CombinedOutput()
-			fmt.Printf("连接设备 [%s] 结果: %s\n", targetAddr, strings.TrimSpace(string(connectOut)))
-			if connErr != nil {
-				return fmt.Errorf("adb connect %s 失败: %w", targetAddr, connErr)
-			}
-			// 二次校验
-			return deviceConnect(targetAddr, true)
-		} else {
-			return fmt.Errorf("设备 [%s] 连接后状态仍为异常 (%s)", targetAddr, deviceStatus)
-		}
+	output, err := runADB(ctx, "connect", target)
+	if err != nil {
+		return output, fmt.Errorf("连接设备 %s 失败: %w", target, err)
 	}
-
-	return nil
+	status, err = deviceStatus(ctx, target)
+	if err != nil {
+		return output, err
+	}
+	if status != "device" {
+		return output, fmt.Errorf("设备 %s 连接失败（%s）: %s", target, status, output)
+	}
+	return output, nil
 }
 
-// extractPackageName 从 dumpsys 输出中提取前台应用包名
+func deviceStatus(ctx context.Context, target string) (string, error) {
+	devices, err := GetDevices(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, dev := range devices {
+		if dev.ID == target {
+			if dev.Status == "unauthorized" {
+				return "", fmt.Errorf("设备 %s 未授权，请在设备上允许调试", target)
+			}
+			return dev.Status, nil
+		}
+	}
+	return "未连接", nil
+}
+
 func extractPackageName(output string) string {
 	pkgRegex := regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+)/`)
 	if match := pkgRegex.FindStringSubmatch(output); len(match) > 1 {
@@ -214,25 +238,23 @@ func extractPackageName(output string) string {
 	return ""
 }
 
-// getActivePackage 获取设备当前运行的前台包名 (跨 Android 版本与主流模拟器兼容)
-func getActivePackage(targetAddr string) (string, error) {
-	// 策略 1: dumpsys window (优先获取当前窗口焦点，适用于大多数原生系统与高版本 Android)
-	out, _ := exec.Command("adb", "-s", targetAddr, "shell", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'").CombinedOutput()
-	if pkg := extractPackageName(string(out)); pkg != "" {
-		return pkg, nil
+func getActivePackage(ctx context.Context, target string) (string, error) {
+	commands := []string{
+		"dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
+		"dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity|ResumedActivity'",
+		"dumpsys activity top",
 	}
-
-	// 策略 2: dumpsys activity activities (兼容 MuMu、雷电等模拟器以及部分定制 ROM)
-	out, _ = exec.Command("adb", "-s", targetAddr, "shell", "dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity|ResumedActivity'").CombinedOutput()
-	if pkg := extractPackageName(string(out)); pkg != "" {
-		return pkg, nil
+	for i, command := range commands {
+		out, err := runADB(ctx, "-s", target, "shell", command)
+		if err != nil {
+			if ctx.Err() != nil || i == len(commands)-1 {
+				return out, err
+			}
+			continue
+		}
+		if pkg := extractPackageName(out); pkg != "" {
+			return pkg, nil
+		}
 	}
-
-	// 策略 3: dumpsys activity top (备用后备方案)
-	out, _ = exec.Command("adb", "-s", targetAddr, "shell", "dumpsys activity top").CombinedOutput()
-	if pkg := extractPackageName(string(out)); pkg != "" {
-		return pkg, nil
-	}
-
 	return "", fmt.Errorf("未检测到当前正在运行的应用包名（请确认屏幕已解锁且应用处于前台）")
 }

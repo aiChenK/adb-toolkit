@@ -13,7 +13,6 @@ adb-service
 # Node dependencies and build
 web/node_modules/
 web/dist/
-web/.eslintcache
 
 # OS and IDE files
 .DS_Store
